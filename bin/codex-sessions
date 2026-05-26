@@ -1,0 +1,998 @@
+#!/usr/bin/env python3
+"""Search local Codex CLI sessions by title, cwd, id, and prompt text."""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import json
+import locale
+import os
+import re
+import shutil
+import sys
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Iterable
+
+
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
+SESSION_ROOTS = [CODEX_HOME / "sessions", CODEX_HOME / "archived_sessions"]
+MIN_LEFT_W = 24
+MIN_RIGHT_W = 34
+DEFAULT_MAX_LEFT_W = 62
+SKIP_TEXT_PREFIXES = (
+    "<environment_context>",
+    "<collaboration_mode>",
+    "<skills_instructions>",
+    "<plugins_instructions>",
+    "<permissions instructions>",
+    "<skill>",
+    "<turn_aborted>",
+    "# Instructions",
+    "# Tools",
+    "The following is the Codex agent",
+    "You are Codex,",
+)
+
+
+@dataclass
+class Session:
+    id: str = ""
+    title: str = ""
+    started_at: str = ""
+    updated_at: str = ""
+    cwd: str = ""
+    cwd_history: list[str] = field(default_factory=list)
+    source: str = ""
+    cli_version: str = ""
+    path: Path | None = None
+    snippets: list[str] = field(default_factory=list)
+    messages: list[str] = field(default_factory=list)
+
+    @property
+    def timestamp_for_sort(self) -> str:
+        return self.updated_at or self.started_at
+
+    @property
+    def search_blob(self) -> str:
+        parts = [
+            self.id,
+            self.title,
+            self.cwd,
+            " ".join(self.cwd_history),
+            " ".join(self.messages),
+            str(self.path or ""),
+        ]
+        return "\n".join(parts).casefold()
+
+
+@dataclass
+class WorkdirGroup:
+    cwd: str
+    sessions: list[Session]
+
+    @property
+    def latest(self) -> str:
+        return max((item.timestamp_for_sort for item in self.sessions), default="")
+
+
+def load_jsonl(path: Path) -> Iterable[dict]:
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        return
+
+
+def extract_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        chunks: list[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                chunks.append(extract_text(item.get("text") or item.get("content")))
+            else:
+                chunks.append(extract_text(item))
+        return "\n".join(chunk for chunk in chunks if chunk)
+    if isinstance(value, dict):
+        return extract_text(value.get("text") or value.get("content"))
+    return str(value)
+
+
+def is_noise_text(text: str) -> bool:
+    stripped = text.strip()
+    return not stripped or any(stripped.startswith(prefix) for prefix in SKIP_TEXT_PREFIXES)
+
+
+def normalize_time(value: str) -> str:
+    if not value:
+        return ""
+    raw = value.strip()
+    raw = re.sub(
+        r"\.(\d{1,12})(?=Z|[+-]\d\d:\d\d|$)",
+        lambda match: "." + (match.group(1) + "000000")[:6],
+        raw,
+    )
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return value
+    if dt.tzinfo is not None:
+        dt = dt.astimezone()
+    return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def short(text: str, width: int) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    if width <= 1:
+        return text[:width]
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def load_titles() -> dict[str, tuple[str, str]]:
+    titles: dict[str, tuple[str, str]] = {}
+    for item in load_jsonl(CODEX_HOME / "session_index.jsonl"):
+        sid = item.get("id") or item.get("session_id") or ""
+        title = item.get("thread_name") or item.get("title") or ""
+        updated_at = item.get("updated_at") or ""
+        if not sid:
+            continue
+        old = titles.get(sid)
+        if old is None or updated_at >= old[1]:
+            titles[sid] = (title, updated_at)
+    return titles
+
+
+def load_history() -> dict[str, list[str]]:
+    history: dict[str, list[str]] = {}
+    for item in load_jsonl(CODEX_HOME / "history.jsonl"):
+        sid = item.get("session_id") or item.get("id") or ""
+        text = item.get("text") or ""
+        if sid and text and not is_noise_text(text):
+            history.setdefault(sid, []).append(text)
+    return history
+
+
+def session_files() -> list[Path]:
+    files: list[Path] = []
+    for root in SESSION_ROOTS:
+        if not root.exists():
+            continue
+        files.extend(root.rglob("*.jsonl"))
+    return files
+
+
+def parse_session_file(path: Path) -> Session:
+    session = Session(path=path)
+    for item in load_jsonl(path):
+        typ = item.get("type")
+        payload = item.get("payload") or {}
+        if typ == "session_meta":
+            session.id = payload.get("id") or session.id
+            session.started_at = payload.get("timestamp") or item.get("timestamp") or session.started_at
+            session.cwd = payload.get("cwd") or session.cwd
+            session.source = payload.get("source") or payload.get("originator") or session.source
+            session.cli_version = payload.get("cli_version") or session.cli_version
+            if session.cwd and session.cwd not in session.cwd_history:
+                session.cwd_history.append(session.cwd)
+        elif typ == "turn_context":
+            cwd = payload.get("cwd") or ""
+            if cwd and cwd not in session.cwd_history:
+                session.cwd_history.append(cwd)
+            if cwd:
+                session.cwd = session.cwd or cwd
+        elif typ == "response_item":
+            role = payload.get("role")
+            if payload.get("type") == "message" and role in {"user", "assistant"}:
+                text = extract_text(payload.get("content"))
+                if not is_noise_text(text):
+                    prefix = "U" if role == "user" else "A"
+                    message = f"{prefix}: {text}"
+                    session.messages.append(message)
+                    if len(session.snippets) < 24:
+                        session.snippets.append(message)
+    if not session.id:
+        match = re.search(r"([0-9a-f]{8}-[0-9a-f-]{27,})", path.name)
+        session.id = match.group(1) if match else path.stem
+    return session
+
+
+def load_sessions() -> list[Session]:
+    titles = load_titles()
+    history = load_history()
+    sessions: dict[str, Session] = {}
+    for path in session_files():
+        session = parse_session_file(path)
+        if session.id in titles:
+            session.title, session.updated_at = titles[session.id]
+        if session.id in history:
+            history_messages = [f"U: {text}" for text in history[session.id]]
+            session.messages.extend(history_messages)
+            for message in history_messages:
+                if len(session.snippets) < 24:
+                    session.snippets.append(message)
+        if not session.title:
+            for snippet in session.snippets:
+                if snippet.startswith("U: "):
+                    session.title = short(snippet[3:], 30)
+                    break
+        existing = sessions.get(session.id)
+        if existing is None or str(path) > str(existing.path or ""):
+            sessions[session.id] = session
+    return sorted(sessions.values(), key=lambda item: item.timestamp_for_sort, reverse=True)
+
+
+def match_session(session: Session, query: list[str], cwd: str | None) -> bool:
+    blob = session.search_blob
+    if cwd and cwd.casefold() not in blob:
+        return False
+    return all(term.casefold() in blob for term in query)
+
+
+def format_table(sessions: list[Session], show_path: bool) -> str:
+    term_width = shutil.get_terminal_size((140, 24)).columns
+    id_w = 13
+    time_w = 16
+    cwd_w = 44 if term_width >= 120 else 30
+    title_w = max(18, term_width - time_w - id_w - cwd_w - (24 if show_path else 4) - 10)
+    headers = ["UPDATED", "ID", "TITLE", "CWD"]
+    if show_path:
+        headers.append("FILE")
+    lines = [
+        f"{headers[0]:<{time_w}}  {headers[1]:<{id_w}}  {headers[2]:<{title_w}}  {headers[3]:<{cwd_w}}"
+        + ("  FILE" if show_path else "")
+    ]
+    for item in sessions:
+        row = (
+            f"{normalize_time(item.timestamp_for_sort):<{time_w}}  "
+            f"{item.id[:13]:<{id_w}}  "
+            f"{short(item.title or '(untitled)', title_w):<{title_w}}  "
+            f"{short(item.cwd or '-', cwd_w):<{cwd_w}}"
+        )
+        if show_path:
+            row += f"  {item.path}"
+        lines.append(row)
+    return "\n".join(lines)
+
+
+def resolve_session(identifier: str, sessions: list[Session]) -> Session | None:
+    possible_path = Path(identifier).expanduser()
+    if possible_path.exists():
+        parsed = parse_session_file(possible_path)
+        titles = load_titles()
+        if parsed.id in titles:
+            parsed.title, parsed.updated_at = titles[parsed.id]
+        return parsed
+    matches = [
+        item
+        for item in sessions
+        if item.id.startswith(identifier) or identifier in item.id or identifier in str(item.path)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def print_transcript(session: Session, full: bool) -> int:
+    print(f"id: {session.id}")
+    print(f"title: {session.title or '(untitled)'}")
+    print(f"started: {normalize_time(session.started_at)}")
+    print(f"updated: {normalize_time(session.updated_at)}")
+    print(f"cwd: {session.cwd or '-'}")
+    if session.cwd_history:
+        print(f"cwd_history: {' | '.join(session.cwd_history)}")
+    print(f"file: {session.path}")
+    print("")
+    if not session.path:
+        return 1
+    count = 0
+    for item in load_jsonl(session.path):
+        if item.get("type") != "response_item":
+            continue
+        payload = item.get("payload") or {}
+        if payload.get("type") != "message":
+            continue
+        role = payload.get("role") or "unknown"
+        if role not in {"user", "assistant"}:
+            continue
+        text = extract_text(payload.get("content"))
+        if is_noise_text(text):
+            continue
+        if not full:
+            text = short(text, 1200)
+        print(f"[{role}]")
+        print(text.strip())
+        print("")
+        count += 1
+    if count == 0:
+        print("(no readable user/assistant messages found)")
+    return 0
+
+
+def cell_width(text: str) -> int:
+    width = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in {"F", "W"} else 1
+    return width
+
+
+def fit_cells(text: str, width: int) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    if width <= 0:
+        return ""
+    if cell_width(text) <= width:
+        return text
+    out: list[str] = []
+    used = 0
+    ellipsis = "…"
+    ellipsis_width = cell_width(ellipsis)
+    for char in text:
+        char_width = 0 if unicodedata.combining(char) else (2 if unicodedata.east_asian_width(char) in {"F", "W"} else 1)
+        if used + char_width + ellipsis_width > width:
+            break
+        out.append(char)
+        used += char_width
+    return "".join(out) + ellipsis
+
+
+def fit_cells_preserve(text: str, width: int) -> str:
+    text = re.sub(r"[\r\n\t]+", " ", text)
+    if width <= 0:
+        return ""
+    if cell_width(text) <= width:
+        return text
+    out: list[str] = []
+    used = 0
+    ellipsis = "…"
+    ellipsis_width = cell_width(ellipsis)
+    for char in text:
+        char_width = 0 if unicodedata.combining(char) else (2 if unicodedata.east_asian_width(char) in {"F", "W"} else 1)
+        if used + char_width + ellipsis_width > width:
+            break
+        out.append(char)
+        used += char_width
+    return "".join(out) + ellipsis
+
+
+def pad_cells(text: str, width: int) -> str:
+    fitted = fit_cells(text, width)
+    return fitted + " " * max(0, width - cell_width(fitted))
+
+
+def safe_addstr(win, y: int, x: int, text: str, attr: int = 0) -> None:
+    try:
+        height, width = win.getmaxyx()
+        if y < 0 or y >= height or x < 0 or x >= width:
+            return
+        win.addstr(y, x, fit_cells_preserve(text, width - x), attr)
+    except curses.error:
+        pass
+
+
+def search_terms(keyword: str) -> list[str]:
+    seen: set[str] = set()
+    terms: list[str] = []
+    for term in keyword.split():
+        folded = term.casefold()
+        if folded and folded not in seen:
+            seen.add(folded)
+            terms.append(term)
+    return sorted(terms, key=len, reverse=True)
+
+
+def highlight_ranges(text: str, terms: list[str]) -> list[tuple[int, int]]:
+    folded = text.casefold()
+    ranges: list[tuple[int, int]] = []
+    for term in terms:
+        needle = term.casefold()
+        if not needle:
+            continue
+        start = 0
+        while True:
+            idx = folded.find(needle, start)
+            if idx < 0:
+                break
+            ranges.append((idx, idx + len(needle)))
+            start = idx + max(1, len(needle))
+    if not ranges:
+        return []
+    ranges.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in ranges:
+        if not merged or start > merged[-1][1]:
+            merged.append((start, end))
+        else:
+            old_start, old_end = merged[-1]
+            merged[-1] = (old_start, max(old_end, end))
+    return merged
+
+
+def safe_add_highlighted(
+    win,
+    y: int,
+    x: int,
+    text: str,
+    width: int,
+    terms: list[str],
+    base_attr: int = 0,
+    highlight_attr: int = 0,
+) -> None:
+    try:
+        height, screen_width = win.getmaxyx()
+        if y < 0 or y >= height or x < 0 or x >= screen_width or width <= 0:
+            return
+        visible = fit_cells_preserve(text, min(width, screen_width - x))
+        ranges = highlight_ranges(visible, terms)
+        cursor = x
+        pos = 0
+        for start, end in ranges:
+            if start > pos:
+                chunk = visible[pos:start]
+                win.addstr(y, cursor, chunk, base_attr)
+                cursor += cell_width(chunk)
+            chunk = visible[start:end]
+            win.addstr(y, cursor, chunk, highlight_attr or curses.A_REVERSE)
+            cursor += cell_width(chunk)
+            pos = end
+        if pos < len(visible):
+            win.addstr(y, cursor, visible[pos:], base_attr)
+    except curses.error:
+        pass
+
+
+def group_workdirs(sessions: list[Session]) -> list[WorkdirGroup]:
+    grouped: dict[str, list[Session]] = {}
+    for session in sessions:
+        grouped.setdefault(session.cwd or "(no cwd)", []).append(session)
+    groups = [WorkdirGroup(cwd=cwd, sessions=items) for cwd, items in grouped.items()]
+    for group in groups:
+        group.sessions.sort(key=lambda item: item.timestamp_for_sort, reverse=True)
+    return sorted(groups, key=lambda item: item.latest, reverse=True)
+
+
+def clamp_index(value: int, count: int) -> int:
+    if count <= 0:
+        return 0
+    return max(0, min(value, count - 1))
+
+
+def keep_visible(index: int, scroll: int, height: int, count: int) -> int:
+    if height <= 0 or count <= 0:
+        return 0
+    if index < scroll:
+        return index
+    if index >= scroll + height:
+        return index - height + 1
+    return max(0, min(scroll, max(0, count - height)))
+
+
+def default_split_width(screen_width: int) -> int:
+    return min(max(34, screen_width // 3), DEFAULT_MAX_LEFT_W)
+
+
+def clamp_split_width(left_w: int, screen_width: int) -> int:
+    max_left = max(MIN_LEFT_W, screen_width - MIN_RIGHT_W - 2)
+    return max(MIN_LEFT_W, min(left_w, max_left))
+
+
+def prompt_line(stdscr, label: str, initial: str = "") -> str | None:
+    value = initial
+    try:
+        curses.curs_set(1)
+    except curses.error:
+        pass
+    while True:
+        height, width = stdscr.getmaxyx()
+        safe_addstr(stdscr, height - 1, 0, " " * max(0, width - 1), curses.A_REVERSE)
+        safe_addstr(stdscr, height - 1, 0, f"{label}{value}", curses.A_REVERSE)
+        try:
+            stdscr.move(height - 1, min(width - 1, cell_width(label + value)))
+        except curses.error:
+            pass
+        stdscr.refresh()
+        key = stdscr.get_wch()
+        if key in ("\n", "\r"):
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            return value.strip()
+        if key == "\x1b":
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            return None
+        if key in ("\b", "\x7f") or key == curses.KEY_BACKSPACE:
+            value = value[:-1]
+            continue
+        if isinstance(key, str) and key.isprintable():
+            value += key
+
+
+def session_preview_lines(session: Session | None, keyword: str) -> list[str]:
+    if session is None:
+        return ["未选中对话。"]
+    terms = [term.casefold() for term in search_terms(keyword)]
+    source = session.messages or session.snippets
+    if terms:
+        matched = [line for line in source if all(term in line.casefold() for term in terms)]
+        lines = [
+            f"标题：{session.title or '（未命名）'}",
+            f"id: {session.id}",
+            f"cwd: {session.cwd or '-'}",
+            f"命中消息数：{len(matched)}",
+            "",
+        ]
+        for message in (matched or source)[:10]:
+            lines.append(message)
+        return lines
+    lines = [
+        f"标题：{session.title or '（未命名）'}",
+        f"id: {session.id}",
+        f"更新时间：{normalize_time(session.timestamp_for_sort)}",
+        f"cwd: {session.cwd or '-'}",
+        f"文件：{session.path}",
+        "",
+    ]
+    lines.extend(source[:8])
+    return lines
+
+
+def run_tui(sessions: list[Session], initial_keyword: str = "", initial_cwd_filter: str = "") -> tuple[str, Session] | None:
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+    groups = group_workdirs(sessions)
+
+    def draw(stdscr, state: dict) -> None:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        if height < 12 or width < 70:
+            safe_addstr(stdscr, 0, 0, "Terminal too small for codex-sessions TUI. Resize to at least 70x12.")
+            return
+
+        cwd_filter = state["cwd_filter"]
+        keyword = state["keyword"]
+        focus = state["focus"]
+        group_idx = state["group_idx"]
+        session_idx = state["session_idx"]
+
+        visible_groups = [
+            group for group in groups if not cwd_filter or cwd_filter.casefold() in group.cwd.casefold()
+        ]
+        group_idx = clamp_index(group_idx, len(visible_groups))
+        state["group_idx"] = group_idx
+
+        if keyword:
+            terms = search_terms(keyword)
+            right_sessions = [session for session in sessions if match_session(session, terms, None)]
+            right_title = f"关键词结果：{keyword}（{len(right_sessions)}）"
+        elif visible_groups:
+            terms = []
+            right_sessions = visible_groups[group_idx].sessions
+            right_title = f"该 work_dir 下的对话（{len(right_sessions)}）"
+        else:
+            terms = []
+            right_sessions = []
+            right_title = "对话"
+
+        session_idx = clamp_index(session_idx, len(right_sessions))
+        state["session_idx"] = session_idx
+
+        if state["left_w"] is None:
+            state["left_w"] = default_split_width(width)
+        left_w = clamp_split_width(int(state["left_w"]), width)
+        state["left_w"] = left_w
+        right_x = left_w + 2
+        right_w = width - right_x
+        body_top = 2
+        body_h = height - 4
+        preview_h = min(max(7, body_h // 3), max(4, body_h - 6))
+        list_h = max(3, body_h - preview_h - 1)
+        preview_top = body_top + list_h + 1
+
+        title = "Codex Sessions"
+        help_text = "直接输入=筛选 work_dirs  ?=帮助  [ ]=调宽  m=鼠标调宽  Enter=打开  /=关键词  Tab=切换  r=恢复  Esc=清空  q=退出"
+        safe_addstr(stdscr, 0, 0, pad_cells(title, width - 1), curses.A_BOLD)
+        safe_addstr(stdscr, 1, 0, pad_cells(help_text, width - 1), curses.A_DIM)
+        for y in range(body_top, height - 1):
+            safe_addstr(stdscr, y, left_w, "│", curses.A_DIM)
+
+        left_header = f"work_dirs 筛选：{cwd_filter or '（无）'}"
+        left_attr = curses.A_BOLD | (curses.A_REVERSE if focus == "cwd" else 0)
+        safe_addstr(stdscr, body_top, 0, pad_cells(left_header, left_w - 1), left_attr)
+
+        group_scroll = keep_visible(group_idx, state["group_scroll"], body_h - 1, len(visible_groups))
+        state["group_scroll"] = group_scroll
+        for row, group in enumerate(visible_groups[group_scroll : group_scroll + body_h - 1], start=body_top + 1):
+            absolute = group_scroll + row - body_top - 1
+            attr = curses.A_REVERSE if focus == "cwd" and absolute == group_idx else 0
+            label = f"{len(group.sessions):>3}  {group.cwd}"
+            safe_addstr(stdscr, row, 0, pad_cells(label, left_w - 1), attr)
+
+        right_attr = curses.A_BOLD | (curses.A_REVERSE if focus == "sessions" else 0)
+        safe_addstr(stdscr, body_top, right_x, pad_cells(right_title, right_w - 1), right_attr)
+        session_scroll = keep_visible(session_idx, state["session_scroll"], list_h - 1, len(right_sessions))
+        state["session_scroll"] = session_scroll
+
+        for offset, session in enumerate(right_sessions[session_scroll : session_scroll + list_h - 1], start=1):
+            absolute = session_scroll + offset - 1
+            attr = curses.A_REVERSE if focus == "sessions" and absolute == session_idx else 0
+            row = body_top + offset
+            line = (
+                f"{normalize_time(session.timestamp_for_sort)}  "
+                f"{session.id[:13]}  "
+                f"{session.title or '(untitled)'}"
+            )
+            if terms:
+                safe_add_highlighted(
+                    stdscr,
+                    row,
+                    right_x,
+                    line,
+                    right_w - 1,
+                    terms,
+                    attr,
+                    state["highlight_attr"] | (attr & curses.A_REVERSE),
+                )
+            else:
+                safe_addstr(stdscr, row, right_x, pad_cells(line, right_w - 1), attr)
+
+        selected = right_sessions[session_idx] if right_sessions else None
+        safe_addstr(stdscr, preview_top, right_x, pad_cells("预览", right_w - 1), curses.A_BOLD)
+        for offset, line in enumerate(session_preview_lines(selected, keyword)[: preview_h - 1], start=1):
+            if terms:
+                safe_add_highlighted(stdscr, preview_top + offset, right_x, line, right_w - 1, terms, 0, state["highlight_attr"])
+            else:
+                safe_addstr(stdscr, preview_top + offset, right_x, pad_cells(line, right_w - 1), 0)
+
+        status = []
+        if keyword:
+            status.append(f"关键词={keyword}")
+        if cwd_filter:
+            status.append(f"目录筛选={cwd_filter}")
+        status.append("鼠标=开" if state["mouse_enabled"] else "鼠标=关")
+        if state["drag_split"]:
+            status.append("正在拖动分栏")
+        status.append(f"左栏={left_w}")
+        if selected:
+            status.append(f"选中={selected.id[:13]}")
+        safe_addstr(stdscr, height - 1, 0, pad_cells("  ".join(status), width - 1), curses.A_REVERSE)
+        stdscr.refresh()
+
+    def selected_session(state: dict) -> Session | None:
+        visible_groups = [
+            group for group in groups if not state["cwd_filter"] or state["cwd_filter"].casefold() in group.cwd.casefold()
+        ]
+        if state["keyword"]:
+            terms = search_terms(state["keyword"])
+            matches = [session for session in sessions if match_session(session, terms, None)]
+            return matches[clamp_index(state["session_idx"], len(matches))] if matches else None
+        if not visible_groups:
+            return None
+        group = visible_groups[clamp_index(state["group_idx"], len(visible_groups))]
+        return group.sessions[clamp_index(state["session_idx"], len(group.sessions))] if group.sessions else None
+
+    def show_help(stdscr, state: dict) -> None:
+        height, width = stdscr.getmaxyx()
+        stdscr.erase()
+        title = "Codex Sessions 使用说明"
+        lines = [
+            "",
+            "移动与切换",
+            "  ↑/↓ 或 j/k      在当前栏移动选中项",
+            "  Tab             在 work_dirs 左栏和对话右栏之间切换焦点",
+            "  Enter 或 →      打开当前 work_dir，右侧显示该目录下的对话",
+            "  b               从右侧对话列表返回左侧，并清空关键词搜索",
+            "  Esc             依次清空关键词、清空 work_dir 筛选、把焦点切回左侧",
+            "",
+            "搜索",
+            "  直接输入        左栏有焦点时，按输入内容筛选 work_dirs",
+            "  Backspace       删除一个 work_dir 筛选字符",
+            "  /               开始一次新的全局关键词搜索；输入框每次都是空的",
+            "  高亮            搜索命中的关键词会在结果列表和预览里高亮",
+            "",
+            "布局",
+            "  [ / ]           缩小或放大左侧 work_dir 栏",
+            "  m               开关鼠标调宽模式；平时建议保持关闭，方便终端复制粘贴",
+            "  鼠标=开         可拖动中间分隔线；单击移动分隔线，双击恢复默认宽度",
+            "",
+            "动作",
+            "  r               对选中的对话执行 codex resume <session_id>",
+            "  ?               打开这个帮助页；任意键返回",
+            "  q               退出",
+            "",
+            f"当前状态：焦点={state['focus']}  鼠标={'开' if state['mouse_enabled'] else '关'}  左栏={state['left_w'] or '自动'}",
+            "",
+            "按任意键返回。",
+        ]
+        safe_addstr(stdscr, 0, 0, pad_cells(title, width - 1), curses.A_BOLD | curses.A_REVERSE)
+        for idx, line in enumerate(lines[: max(0, height - 2)], start=1):
+            attr = curses.A_BOLD if line and not line.startswith(" ") and not line.startswith("按任意键") else 0
+            if line.startswith("按任意键"):
+                attr = curses.A_REVERSE
+            safe_addstr(stdscr, idx, 0, pad_cells(line, width - 1), attr)
+        stdscr.refresh()
+        try:
+            stdscr.get_wch()
+        except curses.error:
+            pass
+
+    def inner(stdscr):
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        curses.use_default_colors()
+        stdscr.keypad(True)
+        highlight_attr = curses.A_REVERSE | curses.A_BOLD
+        try:
+            if curses.has_colors():
+                curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+                highlight_attr = curses.color_pair(1) | curses.A_BOLD
+        except curses.error:
+            pass
+        def set_mouse(enabled: bool) -> None:
+            try:
+                curses.mouseinterval(0)
+                if enabled:
+                    curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+                    sys.stdout.write("\033[?1000h\033[?1002h\033[?1006h")
+                else:
+                    curses.mousemask(0)
+                    sys.stdout.write("\033[?1000l\033[?1002l\033[?1003l\033[?1006l")
+                sys.stdout.flush()
+            except (curses.error, OSError):
+                pass
+
+        set_mouse(False)
+        state = {
+            "cwd_filter": initial_cwd_filter,
+            "keyword": initial_keyword,
+            "focus": "sessions" if initial_keyword else "cwd",
+            "group_idx": 0,
+            "session_idx": 0,
+            "group_scroll": 0,
+            "session_scroll": 0,
+            "highlight_attr": highlight_attr,
+            "left_w": None,
+            "drag_split": False,
+            "mouse_enabled": False,
+        }
+        try:
+            while True:
+                draw(stdscr, state)
+                key = stdscr.get_wch()
+                if key in ("q", "Q"):
+                    return None
+                if key == "?":
+                    show_help(stdscr, state)
+                    continue
+                if key == curses.KEY_RESIZE:
+                    if state["left_w"] is not None:
+                        _, width = stdscr.getmaxyx()
+                        state["left_w"] = clamp_split_width(int(state["left_w"]), width)
+                    continue
+                if key == curses.KEY_MOUSE:
+                    if not state["mouse_enabled"]:
+                        continue
+                    try:
+                        _, mx, my, _, bstate = curses.getmouse()
+                    except curses.error:
+                        continue
+                    _, width = stdscr.getmaxyx()
+                    left_w = clamp_split_width(int(state["left_w"] or default_split_width(width)), width)
+                    on_divider = abs(mx - left_w) <= 1 and my >= 2
+                    if bstate & curses.BUTTON1_RELEASED:
+                        if state["drag_split"]:
+                            state["left_w"] = clamp_split_width(mx, width)
+                        state["drag_split"] = False
+                        continue
+                    if on_divider and bstate & curses.BUTTON1_DOUBLE_CLICKED:
+                        state["left_w"] = default_split_width(width)
+                        state["drag_split"] = False
+                        continue
+                    if on_divider and bstate & curses.BUTTON1_CLICKED:
+                        state["left_w"] = clamp_split_width(mx, width)
+                        state["drag_split"] = False
+                        continue
+                    if state["drag_split"] or (on_divider and bstate & curses.BUTTON1_PRESSED):
+                        state["drag_split"] = True
+                        state["left_w"] = clamp_split_width(mx, width)
+                        continue
+                    continue
+                if key in ("m", "M"):
+                    state["mouse_enabled"] = not state["mouse_enabled"]
+                    state["drag_split"] = False
+                    set_mouse(state["mouse_enabled"])
+                    continue
+                if key in ("[", "{"):
+                    _, width = stdscr.getmaxyx()
+                    current = int(state["left_w"] or default_split_width(width))
+                    state["left_w"] = clamp_split_width(current - 4, width)
+                    continue
+                if key in ("]", "}"):
+                    _, width = stdscr.getmaxyx()
+                    current = int(state["left_w"] or default_split_width(width))
+                    state["left_w"] = clamp_split_width(current + 4, width)
+                    continue
+                if key == "\t":
+                    state["focus"] = "sessions" if state["focus"] == "cwd" else "cwd"
+                    continue
+                if key == curses.KEY_RIGHT:
+                    state["focus"] = "sessions"
+                    continue
+                if key == curses.KEY_LEFT:
+                    state["focus"] = "cwd"
+                    continue
+                if key == "\x1b":
+                    if state["keyword"]:
+                        state["keyword"] = ""
+                        state["session_idx"] = 0
+                        state["focus"] = "cwd"
+                    elif state["cwd_filter"]:
+                        state["cwd_filter"] = ""
+                        state["group_idx"] = 0
+                    else:
+                        state["focus"] = "cwd"
+                    continue
+                if key == "/":
+                    value = prompt_line(stdscr, "关键词搜索：")
+                    if value is not None:
+                        state["keyword"] = value
+                        state["focus"] = "sessions"
+                        state["session_idx"] = 0
+                        state["session_scroll"] = 0
+                    continue
+                if key in ("\n", "\r"):
+                    if state["focus"] == "cwd":
+                        state["focus"] = "sessions"
+                        state["session_idx"] = 0
+                        state["session_scroll"] = 0
+                    continue
+                if key in ("b", "B") and state["focus"] == "sessions":
+                    state["keyword"] = ""
+                    state["focus"] = "cwd"
+                    state["session_idx"] = 0
+                    state["session_scroll"] = 0
+                    continue
+                if key in ("r", "R") and state["focus"] == "sessions":
+                    session = selected_session(state)
+                    if session is not None:
+                        return ("resume", session)
+                    continue
+                if key in (curses.KEY_UP, "k") and state["focus"] == "sessions":
+                    state["session_idx"] = max(0, state["session_idx"] - 1)
+                    continue
+                if key in (curses.KEY_DOWN, "j") and state["focus"] == "sessions":
+                    state["session_idx"] += 1
+                    continue
+                if key == curses.KEY_UP and state["focus"] == "cwd":
+                    state["group_idx"] = max(0, state["group_idx"] - 1)
+                    state["session_idx"] = 0
+                    continue
+                if key == curses.KEY_DOWN and state["focus"] == "cwd":
+                    state["group_idx"] += 1
+                    state["session_idx"] = 0
+                    continue
+                if key in ("\b", "\x7f") or key == curses.KEY_BACKSPACE:
+                    if state["focus"] == "cwd" and state["cwd_filter"]:
+                        state["cwd_filter"] = state["cwd_filter"][:-1]
+                        state["group_idx"] = 0
+                        state["session_idx"] = 0
+                    continue
+                if isinstance(key, str) and key.isprintable() and state["focus"] == "cwd":
+                    state["cwd_filter"] += key
+                    state["group_idx"] = 0
+                    state["session_idx"] = 0
+        finally:
+            set_mouse(False)
+
+    return curses.wrapper(inner)
+
+
+def exec_codex_resume(session: Session) -> None:
+    cwd = Path(session.cwd).expanduser() if session.cwd else None
+    if cwd and cwd.exists() and cwd.is_dir():
+        os.chdir(cwd)
+    codex = shutil.which("codex")
+    if not codex:
+        print("codex executable was not found in PATH.", file=sys.stderr)
+        raise SystemExit(127)
+    os.execv(codex, [codex, "resume", session.id])
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Interactively browse or list local Codex CLI sessions with cwd/work_dir.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("query", nargs="*", help="Keywords to search in title, cwd, id, path, and readable transcript text")
+    parser.add_argument("--cwd", help="Filter by cwd/work_dir substring")
+    parser.add_argument("--tui", action="store_true", help="Open the interactive terminal UI")
+    parser.add_argument("--list", action="store_true", help="Force non-interactive table output")
+    parser.add_argument("-n", "--limit", type=int, default=25, help="Maximum rows to print")
+    parser.add_argument("--all", action="store_true", help="Print all matching rows")
+    parser.add_argument("--path", action="store_true", help="Include JSONL file path")
+    parser.add_argument("--json", action="store_true", help="Print JSONL records instead of a table")
+    parser.add_argument("--show", metavar="ID_OR_FILE", help="Print a readable transcript for one session")
+    parser.add_argument("--full", action="store_true", help="Do not truncate messages in --show output")
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    sessions = load_sessions()
+
+    if args.show:
+        session = resolve_session(args.show, sessions)
+        if session is None:
+            print(f"No unique session matched: {args.show}", file=sys.stderr)
+            return 2
+        return print_transcript(session, args.full)
+
+    should_open_tui = args.tui or (
+        not args.list
+        and not args.query
+        and args.cwd is None
+        and not args.json
+        and not args.path
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
+    if should_open_tui:
+        action = run_tui(sessions, initial_keyword=" ".join(args.query), initial_cwd_filter=args.cwd or "")
+        if action and action[0] == "resume":
+            exec_codex_resume(action[1])
+        return 0
+
+    matches = [item for item in sessions if match_session(item, args.query, args.cwd)]
+    if not args.all:
+        matches = matches[: max(args.limit, 0)]
+
+    if args.json:
+        for item in matches:
+            print(
+                json.dumps(
+                    {
+                        "id": item.id,
+                        "title": item.title,
+                        "started_at": item.started_at,
+                        "updated_at": item.updated_at,
+                        "cwd": item.cwd,
+                        "cwd_history": item.cwd_history,
+                        "path": str(item.path or ""),
+                        "snippets": item.snippets[:5],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+    else:
+        print(format_table(matches, args.path))
+        if args.query or args.cwd:
+            print(f"\n{len(matches)} shown. Use --all to print every match, --path for JSONL paths, --show <id> for transcript.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
